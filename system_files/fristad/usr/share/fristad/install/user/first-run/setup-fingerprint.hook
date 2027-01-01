@@ -1,0 +1,12 @@
+#!/bin/bash
+
+set -e
+
+# Only invite when there's a reader to use and it isn't set up yet (the lock
+# PAM file is the last thing the setup writes on success).
+if fristad-hw-fingerprint && [[ ! -f /etc/pam.d/fristad-lock-fingerprint ]] &&
+  fristad-done ensure fingerprint-setup-invitation; then
+  fristad-notification-send -u critical -g 󰈷 "$(fristad-i18n firstRun.fingerprintTitle)" \
+    "$(fristad-i18n firstRun.fingerprintBody)" \
+    --exec fristad-setup-security-fingerprint
+fi

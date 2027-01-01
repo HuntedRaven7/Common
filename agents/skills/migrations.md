@@ -1,0 +1,168 @@
+# Fristad migrations
+
+Read [`docs/migrations.md`](../../docs/migrations.md) for the full Fristad migration authoring guide, including skel marker seeding and fresh-install rules.
+
+Fristad migrations are one-time repair scripts for existing Fristad installs. All upstream Omarchy migrations were removed; existing Omarchy installs are not converted in place. They are
+used when a package update needs to change state that pacman cannot safely own by
+itself.
+
+## Migration model
+
+Migrations live in:
+
+```text
+migrations/*.sh
+```
+
+They run as the current Fristad user through `fristad-migrate`, normally during
+`fristad update`. A migration may touch user/session state (`~/.config`,
+`~/.local`, user systemd, browser/editor prefs, DBus/session state), and may also
+perform machine-wide repairs when needed.
+
+Completion state is per-user:
+
+```text
+~/.local/state/fristad/migrations/<migration filename>
+```
+
+That means every user gets a chance to run every migration. Migrations run as the
+user; privileged operations should invoke the appropriate helper or privilege
+prompt themselves. Migrations must be idempotent: if one user already applied a
+machine-wide repair, the same migration running for another user should detect
+that and no-op.
+
+## When migrations run
+
+### During `fristad update`
+
+`fristad update` is the normal update path. It runs package updates, then:
+
+```bash
+fristad-migrate
+fristad-hook post-update
+```
+
+`fristad-migrate` waits for any active pacman transaction to finish, then runs
+all pending migrations for the current user in the visible update terminal.
+
+### At login
+
+Every graphical login starts `fristad-migrate-notify.service` after
+`graphical-session.target`. The notifier checks:
+
+```bash
+fristad-migrate --pending
+```
+
+It stays silent while `fristad update` holds its lock, since that update applies
+the pending migrations itself.
+
+If that user has pending migrations, it shows a notification that opens a
+terminal for:
+
+```bash
+fristad-migrate
+```
+
+The notifier never runs migrations silently in the background.
+
+This is what covers users who did not run the update themselves: someone who
+ran a direct `sudo pacman -Syu` after the warn-only pacman guard, and any second
+user on the machine, whose migration markers are per-user and therefore still
+missing after another user updated.
+
+Login is the only trigger on purpose. Watching the packaged migration directory
+also fires during a normal `fristad update`, which prompts for migrations that
+`fristad-migrate` is about to run in the visible update terminal.
+
+### Manually
+
+Users can safely run:
+
+```bash
+fristad-migrate
+```
+
+at any time. Already-completed migrations are skipped.
+
+## Inspecting pending migrations
+
+Use:
+
+```bash
+fristad-migrate --pending
+```
+
+Exit behavior:
+
+- `0` — one or more migrations are pending
+- non-zero — no migrations are pending
+
+Output is one pending migration per line:
+
+```text
+1781158082.sh
+```
+
+## Creating a migration
+
+Use the helper:
+
+```bash
+fristad-dev-add-migration --no-edit
+```
+
+This creates:
+
+```text
+migrations/<unix timestamp>.sh
+```
+
+New migration format:
+
+- File permissions must be `0644` (`-rw-r--r--`). Migration runners execute them
+  with `bash -euo pipefail`, not through executable bits.
+- No shebang line.
+- Start with an `echo` describing what the migration does.
+- Use `$FRISTAD_PATH` to reference the Fristad directory.
+- Be idempotent. Check existing state before changing it.
+- Migrations are strictly ordered and synchronous. A migration that cannot finish must exit non-zero, remain pending, and stop the queue; never mark later migrations complete against state an earlier migration has not established.
+- A migration waiting on a package that has not landed yet (a settings package still declaring what it changes, say) exits `75` with a line saying what it waits for. It stays pending and stops the queue like a failure, but `fristad update` carries on, and the next update or login runs it again. A dev checkout routinely runs ahead of its packages, so a plain failure there would break every update until the package is rebuilt. Any other non-zero exit is a real failure and stops the update.
+- Use helper commands such as `fristad-cmd-present`, `fristad-cmd-missing`,
+  `fristad-pkg-add`, `fristad-pkg-drop`, `fristad-pkg-present`, and
+  `fristad-pkg-missing` when appropriate.
+- Don't stop the update to ask the user to close an app. When a change can only land while an app is closed (a running browser writes its own Preferences back over it), queue an Fristad command that finishes it with `fristad-provision-next-boot add <fristad-command>` and `fristad-state set reboot-required`. Hyprland's start runs the queue before the user opens anything, and a command that fails stays queued for the next login.
+- Never restart the Fristad shell. `fristad update` restarts it unconditionally
+  after migrations run, and the login-time shell already runs current code and
+  hot-reloads `shell.json` edits.
+- Raw `pacman`, `command -v`, and direct config edits are acceptable when
+  needed for one-off repair work.
+
+Example:
+
+```bash
+echo "Relink Neovim theme to Fristad current state"
+
+theme_link="$HOME/.config/nvim/lua/plugins/theme.lua"
+current_relative_target="../../../../.local/state/fristad/current/theme/neovim.lua"
+
+[[ -L $theme_link ]] || exit 0
+ln -sfn "$current_relative_target" "$theme_link"
+```
+
+## Testing migrations
+
+Run a migration against a temporary home when possible:
+
+```bash
+HOME=$(mktemp -d) bash -euo pipefail migrations/<timestamp>.sh
+```
+
+To rerun a migration locally, remove its marker and run the migrator:
+
+```bash
+rm ~/.local/state/fristad/migrations/<migration>.sh
+fristad-migrate
+```
+
+Don't add a test for a migration under `test/`. It runs once per machine and is frozen once it ships, so the test stops guarding anything. If a migration needs logic worth testing, put that logic in a `bin/` command the migration calls and test the command. Tests of `fristad-migrate`, the login notifier, and the update pipeline stay.
