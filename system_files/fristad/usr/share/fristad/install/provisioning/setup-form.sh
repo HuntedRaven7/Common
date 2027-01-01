@@ -1,0 +1,389 @@
+# The setup form: every question Fristad asks a human to describe their machine
+# — keyboard, account, hostname, timezone — the table they are reviewed
+# in, plus the rules those answers are checked against. Shared by the two places that ask them: the ISO
+# configurator's user step and this package's first-boot owner setup
+# (fristad-provision-owner). Sourced by both, so the copies cannot drift the way
+# the keyboard list already did.
+#
+# The form also holds the XKB layout of each keymap in that list that systemd's
+# kbd-model-map lacks. The ISO, first-boot setup and Setup > Keyboard all read
+# it from here, so the desktop types what the console does.
+#
+# Every prompt reports one of three statuses, and both callers read them the
+# same way:
+#
+#   0    field is set, move on
+#   1    Esc — unwind to the start of the form
+#   130  Ctrl+C — a per-caller side channel (the installer arms deferred
+#        provisioning or toggles encryption; first-boot setup offers a reboot)
+#
+# gum is the reason those two are the whole vocabulary: Esc and Ctrl+C are the
+# only keys any gum widget exits on, and Ctrl+C arrives as a byte in raw mode,
+# so it never reaches the shell as SIGINT. Act on the status, never on a trap.
+#
+# Callers supply `notice <message> <seconds>` for validation feedback, and set
+# the variables these prompts write: keyboard, keyboard_label,
+# keyboard_input_method, keyboard_xkb_layout, username,
+# password, password_confirmation, full_name, email_address, hostname, timezone.
+#
+# Callers may also set FRISTAD_FORM_KEYBOARD_DEFAULT (a layout label to
+# preselect), FRISTAD_FORM_TIMEZONE_DEFAULT (a timezone that beats the
+# network's guess) and FRISTAD_FORM_TIMEZONE_FALLBACK (one used only when that
+# guess fails).
+
+FRISTAD_FORM_CONSOLE_LANGUAGES='bg ca cs da de el en es-MX et fi fil fr ga hr hu id is it lt lv ms nl no pl pt pt-BR ro ru sk sl sr sv sw tr uk uz'
+
+FRISTAD_FORM_BACK=1
+FRISTAD_FORM_SIGNAL=130
+
+# How every screen of the form looks. gum's key hints ("enter submit") are
+# hardcoded English and add nothing to prompts that already say what to do.
+export GUM_CHOOSE_SHOW_HELP=false GUM_CONFIRM_SHOW_HELP=false GUM_FILTER_SHOW_HELP=false GUM_INPUT_SHOW_HELP=false
+export GUM_CONFIRM_PROMPT_FOREGROUND="6"
+export GUM_CONFIRM_SELECTED_FOREGROUND="0"
+export GUM_CONFIRM_SELECTED_BACKGROUND="2"
+export GUM_CONFIRM_UNSELECTED_FOREGROUND="7"
+export GUM_CONFIRM_UNSELECTED_BACKGROUND="0"
+# gum asks COLORTERM how many colours the console has. The installer's login
+# shell says truecolor, so gum sends its colours as they are and the kernel
+# settles each on the nearest of the console's sixteen: the palette's purple
+# for prompts and selections. First-boot setup is a systemd unit with no
+# COLORTERM, where gum picks from sixteen itself and lands on blue and red.
+export COLORTERM=${COLORTERM:-yes}
+
+# The English layouts lead, then everything else alphabetically. gum choose
+# paginates in --height-sized pages and jumps to the page holding --selected,
+# so an alphabetical English (US) landed deep enough to sit alone at the edge
+# of a page of layouts nobody scanning for it reads. Up here the default and
+# its variants are the first thing on screen no matter how the list grows.
+FRISTAD_KEYBOARD_LAYOUTS=$'English (US)|us
+English (UK)|uk
+English (US, Dvorak)|dvorak
+English (US, Colemak)|colemak
+Belarusian|by
+Belgian|be-latin1
+Bulgarian|bg-cp1251
+Chinese (Simplified, Pinyin)|us|pinyin
+Croatian|croat
+Czech|cz
+Danish|dk-latin1
+Dutch|nl
+Estonian|et
+Finnish|fi
+French|fr-latin1
+French (Canada)|cf
+French (Switzerland)|fr_CH-latin1
+Georgian|ge
+German|de-latin1
+German (Switzerland)|de_CH-latin1
+Greek|gr
+Hebrew|il
+Hong Kong (Cangjie)|us|cangjie5
+Hungarian|hu
+Icelandic|is-latin1
+Irish|ie
+Italian|it
+Japanese|jp106|mozc
+Japanese (US keyboard)|us|mozc
+Kazakh|kazakh
+Korean|us|hangul|kr:kr104
+Kyrgyz|kyrgyz
+Lao|us||la
+Latvian|lv
+Lithuanian|lt
+Macedonian|mk-utf
+Norwegian|no-latin1
+Polish|pl
+Portuguese|pt-latin1
+Portuguese (Brazil)|br-abnt2
+Romanian|ro
+Russian|ru
+Serbian|sr-latin
+Slovak|sk-qwertz
+Slovenian|slovene
+Spanish|es
+Spanish (Latin American)|la-latin1
+Swedish|sv-latin1
+Taiwan (Zhuyin)|us|chewing
+Tajik|tj_alt-UTF8
+Turkish|trq
+Ukrainian|ua'
+
+# The XKB layout for each keymap in the list above that systemd's kbd-model-map
+# lacks. The values come from the kbd-model-map rows of the nearest keymaps.
+# kbd's cz is QWERTY, and bg-cp1251 is phonetic. A non-Latin layout keeps US as
+# its second layout, so the shared password stays typeable. Prints "layout
+# variant options" with "-" for an empty field, or returns 1 for other keymaps.
+fristad_keymap_xkb_extra() {
+  local layout variant=- options=- switch=grp:shifts_toggle,grp_led:scroll
+  case $1 in
+    colemak) layout=us variant=colemak ;;
+    bg-cp1251) layout=bg,us variant=phonetic, options=$switch ;;
+    cz) layout=cz,us variant=qwerty, options=$switch ;;
+    de_CH-latin1) layout=ch ;;
+    kyrgyz) layout=kg,us options=$switch ;;
+    no-latin1) layout=no ;;
+    pl) layout=pl ;;
+    ua) layout=ua,us options=$switch ;;
+    *) return 1 ;;
+  esac
+  printf '%s %s %s\n' "$layout" "$variant" "$options"
+}
+
+# Prints the /etc/vconsole.conf XKB lines for a keymap that
+# fristad_keymap_xkb_extra knows, or returns 1. systemd-firstboot and localectl
+# write XKB lines only for keymaps in kbd-model-map. Hyprland, the login screen
+# and the boot splash read the layout from these lines. The ISO and first-boot
+# setup add them when they write the keymap of the installed system, and the
+# boot splash's migration on a machine set up before them.
+fristad_keymap_xkb_settings() {
+  local layout variant options
+  read -r layout variant options < <(fristad_keymap_xkb_extra "$1") || return 1
+
+  printf 'XKBLAYOUT=%s\nXKBMODEL=pc105\n' "$layout"
+  [[ $variant == "-" ]] || printf 'XKBVARIANT=%s\n' "$variant"
+  [[ $options != "-" ]] || options=""
+  printf 'XKBOPTIONS=terminate:ctrl_alt_bksp%s\n' "${options:+,$options}"
+}
+
+FRISTAD_USERNAME_PATTERN='^[a-z_][a-z0-9_-]*[$]?$'
+FRISTAD_RESERVED_USERNAMES='^(root|bin|daemon|mail|ftp|http|nobody|dbus|systemd-coredump|systemd-network|systemd-oom|systemd-journal-remote|systemd-resolve|systemd-timesync|tss|uuidd|alpm|git|avahi|cups|cups-browsed|lp|_talkd|polkitd|rtkit|qemu|brltty|gluster|rpc|libvirt-qemu|pcscd|nvidia-persistenced|sddm|greeter)$'
+FRISTAD_HOSTNAME_PATTERN='^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$'
+FRISTAD_HOSTNAME_DEFAULT='fristad'
+
+# Installer targets are empty, so any account is fair game; first-boot setup
+# overrides this because its machine already has users.
+fristad_username_taken() { return 1; }
+
+# `x=$(gum ...) && status=0 || status=$?` rather than a bare assignment followed
+# by `status=$?`: one caller runs under `set -e`, where a cancelled prompt is a
+# failing assignment that would kill the script before the status is read.
+
+# Install media for one market can leave its keyboard and timezone choices for
+# a first-boot owner setup: plain KEY=value lines, read as data. The live
+# installer sets the same defaults in its environment instead.
+fristad_form_defaults=${FRISTAD_FORM_DEFAULTS:-/etc/fristad/form-defaults}
+if [[ -r $fristad_form_defaults ]]; then
+  while IFS='=' read -r fristad_form_key fristad_form_value; do
+    case "$fristad_form_key" in
+      KEYBOARD) : "${FRISTAD_FORM_KEYBOARD_DEFAULT:=$fristad_form_value}" ;;
+      TIMEZONE) : "${FRISTAD_FORM_TIMEZONE_DEFAULT:=$fristad_form_value}" ;;
+    esac
+  done <"$fristad_form_defaults"
+  unset fristad_form_key fristad_form_value
+fi
+# A layout the caller or the install media named.
+fristad_form_keyboard_preset=${FRISTAD_FORM_KEYBOARD_DEFAULT:-}
+
+# The form's strings live in the English CLI catalog.
+fristad_form_i18n=${FRISTAD_PATH:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}/default/i18n
+
+# fristad_form_text <key> [args...]: the string, %1.. filled from the arguments.
+fristad_form_text() {
+  local text key=$1 arg i=1
+  text=$(jq -rn --arg key "$1" 'input | .[$key] // empty' "$fristad_form_i18n/en/cli.json" 2>/dev/null) || text=""
+  text=${text:-$key}
+  shift
+  for arg in "$@"; do
+    text=${text//"%$i"/"$arg"}
+    i=$((i + 1))
+  done
+  printf '%s' "$text"
+}
+
+language=en
+FRISTAD_FORM_LANGUAGE=en
+FRISTAD_FORM_KEYBOARD_DEFAULT=${FRISTAD_FORM_KEYBOARD_DEFAULT:-${fristad_form_keyboard_preset:-English (US)}}
+FRISTAD_FORM_TIMEZONE_FALLBACK=${FRISTAD_FORM_TIMEZONE_FALLBACK:-UTC}
+
+fristad_prompt_keyboard() {
+  local choice status layouts default=${FRISTAD_FORM_KEYBOARD_DEFAULT:-English (US)}
+  layouts=$(cut -d'|' -f1 <<<"$FRISTAD_KEYBOARD_LAYOUTS")
+  # gum splits --selected on commas, so "Chinese (Simplified, Pinyin)" needs them escaped.
+  choice=$(gum choose --height 10 --selected "${default//,/\\,}" \
+    --header "$(fristad_form_text setupForm.keyboardHeader)" <<<"$layouts") && status=0 || status=$?
+  ((status == 0)) || return $status
+
+  local line selection=""
+  while IFS= read -r line; do
+    if [[ ${line%%|*} == "$choice" ]]; then
+      selection=$line
+      break
+    fi
+  done <<<"$FRISTAD_KEYBOARD_LAYOUTS"
+  [[ -n $selection ]] || return 1
+  IFS='|' read -r keyboard_label keyboard keyboard_input_method keyboard_xkb_layout <<< "$selection"
+  keyboard_input_method=${keyboard_input_method:-none}
+  keyboard_xkb_layout=${keyboard_xkb_layout:-}
+}
+
+# Root-side persistence. Console keymaps remain real keymaps; the input
+# preference survives separately for every user of the installed system.
+fristad_persist_input_selection() {
+  local target_root=${1:-} method=${keyboard_input_method:-none} layout=${keyboard_xkb_layout:-}
+  case "$method" in none | mozc | hangul | pinyin | chewing | cangjie5) ;; *) return 1 ;; esac
+  case "$layout" in "" | kr | kr:kr104 | la) ;; *) return 1 ;; esac
+  mkdir -p "$target_root/etc/fristad"
+  printf 'INPUT_METHOD=%s\nXKB_LAYOUT=%s\n' "$method" "$layout" > "$target_root/etc/fristad/input-method"
+}
+
+fristad_prompt_username() {
+  local status
+  while true; do
+    username=$(gum input --placeholder "$(fristad_form_text setupForm.usernamePlaceholder)" --prompt.foreground="#845DF9" --prompt "$(fristad_form_text setupForm.usernamePrompt)") && status=0 || status=$?
+    ((status == 0)) || return $status
+
+    if [[ "$username" =~ $FRISTAD_USERNAME_PATTERN ]]; then
+      if [[ "$username" =~ $FRISTAD_RESERVED_USERNAMES ]]; then
+        notice "$(fristad_form_text setupForm.usernameReserved)" 1
+      elif fristad_username_taken "$username"; then
+        notice "$(fristad_form_text setupForm.usernameTaken)" 1
+      else
+        return 0
+      fi
+    else
+      notice "$(fristad_form_text setupForm.usernameInvalid)" 1
+    fi
+  done
+}
+
+fristad_prompt_password() {
+  local status
+  while true; do
+    password=$(gum input --placeholder "$(fristad_form_text setupForm.passwordPlaceholder)" --prompt.foreground="#845DF9" --password --prompt "$(fristad_form_text setupForm.passwordPrompt)") && status=0 || status=$?
+    ((status == 0)) || return $status
+    password_confirmation=$(gum input --placeholder "$(fristad_form_text setupForm.confirmPlaceholder)" --prompt.foreground="#845DF9" --password --prompt "$(fristad_form_text setupForm.confirmPrompt)") && status=0 || status=$?
+    ((status == 0)) || return $status
+
+    if [[ -n "$password" && "$password" == "$password_confirmation" ]]; then
+      return 0
+    elif [[ -z "$password" ]]; then
+      notice "$(fristad_form_text setupForm.passwordBlank)" 1
+    else
+      notice "$(fristad_form_text setupForm.passwordMismatch)" 1
+    fi
+  done
+}
+
+# Only ISO configurators from before fristad-setup-git still call this.
+# Both fields are skippable with Return, so an empty value is a real answer and
+# only Esc/Ctrl+C end the prompt early.
+fristad_prompt_identity() {
+  local status
+  full_name=$(gum input --placeholder "Used for git authentication (hit return to skip)" --prompt.foreground="#845DF9" --prompt "Full name> ") && status=0 || status=$?
+  ((status == 0)) || return $status
+  email_address=$(gum input --placeholder "Used for git authentication (hit return to skip)" --prompt.foreground="#845DF9" --prompt "Email address> ") && status=0 || status=$?
+  return $status
+}
+
+# Lowercase letters and digits, every other run of characters one dash, none at
+# either end: "Dell Inc." is "dell-inc".
+fristad_hostname_slug() {
+  sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' <<<"${1,,}"
+}
+
+# The machine's maker and model, "dell xps14", from the firmware's DMI tables,
+# or from the device tree on ARM machines that have none ("Apple MacBook Pro
+# (14-inch, M2 Pro, 2023)"). The model is its first two words run together,
+# which is the name people know: XPS 14 9440, EliteBook 840 G10 Notebook PC,
+# Laptop 13 (AMD Ryzen 7040Series). Virtual machines are "vm", and placeholders
+# from boards nobody filled in are nothing.
+fristad_hardware_name() {
+  local dmi=${FRISTAD_DMI_DIR:-/sys/class/dmi/id} tree=${FRISTAD_DEVICE_TREE_MODEL:-/proc/device-tree/model}
+  local vendor="" model="" maker first words
+
+  if [[ -r $dmi/sys_vendor ]]; then
+    vendor=$(<"$dmi/sys_vendor")
+    # Lenovo's product_name is a part number (21KC003FUS); the name on the lid
+    # is its product_version.
+    if [[ ${vendor,,} == "lenovo" ]]; then
+      model=$(cat "$dmi/product_version" 2>/dev/null) || model=""
+    else
+      model=$(cat "$dmi/product_name" 2>/dev/null) || model=""
+    fi
+  elif [[ -r $tree ]]; then
+    model=$(tr -d '\0' <"$tree")
+    vendor=${model%% *}
+    model=${model#"$vendor"}
+  fi
+
+  case "${vendor,,} ${model,,}" in
+    *qemu* | *virtualbox* | *vmware* | *"virtual machine"* | *kvm* | *parallels* | *bochs* | "xen "*)
+      echo vm
+      return
+      ;;
+  esac
+  case ${vendor,,} in *"to be filled"* | *"system manufacturer"* | *"default string"* | *"not applicable"*) vendor="" ;; esac
+  case ${model,,} in *"to be filled"* | *"system product name"* | *"default string"* | *"not applicable"*) model="" ;; esac
+
+  first=$(fristad_hostname_slug "${vendor%% *}")
+  case $first in
+    asustek) maker=asus ;;
+    micro-star) maker=msi ;;
+    hewlett-packard) maker=hp ;;
+    *) maker=$first ;;
+  esac
+
+  # Drop what's in parentheses, and the maker's name where the model repeats
+  # it (HP EliteBook, ASUS Zenbook).
+  read -ra words <<<"$(fristad_hostname_slug "$(sed -E 's/\([^)]*\)//g' <<<"$model")" | tr - ' ')"
+  [[ -n ${words[0]:-} && (${words[0]} == "$maker" || ${words[0]} == "$first") ]] && words=("${words[@]:1}")
+  model="${words[0]:-}${words[1]:-}"
+
+  echo "${maker:0:12} ${model:0:16}"
+}
+
+# The hostname, made from the owner and the machine (dhh-dell-xps14) rather
+# than asked for; Setup > Network > Hostname changes it after install.
+fristad_generate_hostname() {
+  local hardware
+  hardware=$(fristad_hardware_name)
+  [[ -n ${hardware// /} ]] || hardware=$FRISTAD_HOSTNAME_DEFAULT
+  hostname=$(fristad_hostname_slug "${username:0:30} $hardware")
+  [[ $hostname =~ $FRISTAD_HOSTNAME_PATTERN ]] || hostname=$FRISTAD_HOSTNAME_DEFAULT
+}
+
+# A fresh machine often hasn't joined a network yet, so the geo guess fails
+# often; guard it or a `set -e` caller dies before the picker opens.
+#
+# The picker is always gum filter, so a city can be typed. The guess leads the
+# list with the search left empty: Enter takes it, and the first key typed
+# searches every zone. Neither --value nor --selected does this. --value puts
+# the guess in the search, so typing "london" searches "Europe/Amsterdamlondon".
+# At limit 1, --selected prints that entry even after another one was picked.
+fristad_prompt_timezone() {
+  local guess status zones
+  # A preset install media names its timezone; otherwise take the caller's
+  # fallback.
+  guess=${FRISTAD_FORM_TIMEZONE_DEFAULT:-${FRISTAD_FORM_TIMEZONE_FALLBACK:-}}
+
+  zones=$(timedatectl list-timezones)
+  if [[ -n $guess && $guess != *$'\n'* && $'\n'$zones$'\n' == *$'\n'"$guess"$'\n'* ]]; then
+    zones=$(printf '%s\n' "$guess"; grep -vxF -- "$guess" <<<"$zones")
+  fi
+
+  timezone=$(gum filter --height 10 --header "$(fristad_form_text setupForm.timezoneHeader)" \
+    --placeholder "$(fristad_form_text setupForm.timezonePlaceholder)" <<<"$zones") && status=0 || status=$?
+  ((status == 0)) || return $status
+
+  [[ -n $timezone ]] || timezone="UTC"
+}
+
+# The answers in one table, and the question that ends the form: 0 they are
+# right, 1 they are to be changed (or Esc), 130 Ctrl+C. gum table ignores gum's
+# padding, so the caller passes the indent its other widgets get.
+fristad_form_review() {
+  local indent=${1:-}
+  printf '%s\t%s\n' \
+    "$(fristad_form_text setupForm.reviewField)" "$(fristad_form_text setupForm.reviewValue)" \
+    "$(fristad_form_text setupForm.reviewKeyboard)" "${keyboard_label:-$keyboard}" \
+    "$(fristad_form_text setupForm.reviewTimezone)" "$timezone" \
+    "$(fristad_form_text setupForm.reviewUsername)" "$username" \
+    "$(fristad_form_text setupForm.reviewPassword)" "$(printf "%${#password}s" | tr ' ' '*')" \
+    "$(fristad_form_text setupForm.reviewHostname)" "$hostname" |
+    gum table -s $'\t' -p | sed "s/^/$indent/"
+
+  echo
+  gum confirm --affirmative "$(fristad_form_text setupForm.reviewYes)" --negative "$(fristad_form_text setupForm.reviewChange)" \
+    "$(fristad_form_text setupForm.reviewPrompt)"
+}

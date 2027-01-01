@@ -1,0 +1,62 @@
+if fristad-hw-nvidia; then
+  # No 32-bit libraries here. Only Steam and the other game launchers run
+  # 32-bit code, and their installers add the driver's
+  # (fristad-install-gaming-gpu-lib32). Installed with the driver, they and
+  # the multilib packages they pull in were 305 MB of the ISO's offline
+  # mirror, for every machine.
+  has_gsp=0
+  if fristad-hw-nvidia-gsp; then
+    has_gsp=1
+    PACKAGES=(linux-fristad-nvidia-open nvidia-utils libva-nvidia-driver)
+  elif fristad-hw-nvidia-without-gsp; then
+    installed_r580=()
+    for pkg in nvidia-580xx-dkms linux-fristad-nvidia-580xx linux-fristad-eevdf-nvidia-580xx linux-fristad-muqss-nvidia-580xx; do
+      if fristad-pkg-present "$pkg"; then
+        installed_r580+=("$pkg")
+      fi
+    done
+    if (( ${#installed_r580[@]} )); then
+      PACKAGES=("${installed_r580[@]}" nvidia-580xx-utils)
+    elif fristad-pkg-present linux-fristad &&
+      [[ $(cat /usr/lib/modules/*/pkgbase 2>/dev/null | sort -u) == "linux-fristad" ]]; then
+      PACKAGES=(linux-fristad-nvidia-580xx nvidia-580xx-utils)
+    else
+      PACKAGES=(nvidia-580xx-dkms nvidia-580xx-utils)
+    fi
+  fi
+
+  # Bail if no supported GPU
+  if [[ -z ${PACKAGES+x} ]]; then
+    echo "No compatible driver for your NVIDIA GPU. See: https://wiki.archlinux.org/title/NVIDIA"
+    exit 0
+  fi
+
+
+  FRISTAD_PKG_DEFER=1 fristad-pkg-add "${PACKAGES[@]}"
+
+  # Dynamic Boost raises mobile RTX power ceilings above the firmware fallback
+  # (e.g. 95 W -> 175 W); NVDA0820 is the ACPI NVPCF device it talks to, so
+  # gating on it keeps nvidia-powerd off desktops and unsupported laptops.
+  if (( has_gsp )) && fristad-battery-present &&
+    compgen -G "/sys/bus/acpi/devices/NVDA0820:*" >/dev/null; then
+    if [[ -n ${FRISTAD_PKG_QUEUE_FILE:-} && -n ${FRISTAD_SERVICE_QUEUE_FILE:-} ]]; then
+      printf '%s\n' nvidia-powerd.service >>"$FRISTAD_SERVICE_QUEUE_FILE"
+    else
+      systemctl enable nvidia-powerd.service
+    fi
+  fi
+
+  # Per-session Hyprland NVIDIA env vars are handled by default/hypr/nvidia.lua.
+
+  # Configure modprobe for early KMS
+  mkdir -p /etc/modprobe.d
+  cat > /etc/modprobe.d/nvidia.conf <<'EOF'
+options nvidia_drm modeset=1
+EOF
+
+  # Configure mkinitcpio for early loading
+  mkdir -p /etc/mkinitcpio.conf.d
+  cat > /etc/mkinitcpio.conf.d/nvidia.conf <<'EOF'
+MODULES+=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)
+EOF
+fi
